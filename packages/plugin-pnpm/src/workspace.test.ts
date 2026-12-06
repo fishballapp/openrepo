@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { assertOnlyPruned, parseLockfile, reachablePatches } from './lockfile.ts';
+import {
+  assertOnlyPruned,
+  parseLockfile,
+  parseWorkspaceLockfile,
+  reachablePatches,
+} from './lockfile.ts';
 import {
   entryMatchesAny,
   overridePackages,
@@ -15,25 +20,30 @@ describe('workspaceDirs', () => {
   it('matches pnpm globs against manifest dirs, negations honoured', () => {
     const files = [
       'packages/a/package.json',
+      'packages/ignored/package.json',
       'projects/x/packages/b/package.json',
       'projects/x/package.json',
       'spikes/s/package.json',
       'package.json',
     ];
-    expect(workspaceDirs(['packages/*', 'projects/*/packages/*', '!spikes/**'], files)).toEqual([
-      'packages/a',
-      'projects/x/packages/b',
-    ]);
+    expect(
+      workspaceDirs(
+        ['packages/*', 'projects/*/packages/*', 'spikes/*', '!packages/ignored', '!spikes/**'],
+        files,
+      ),
+    ).toEqual(['packages/a', 'projects/x/packages/b']);
   });
 });
 
 describe('workspaceDependencyNames', () => {
-  it('accepts * ^ ~ and refuses alias and path forms', () => {
+  it('accepts * ^ ~, deduplicates across sections, and refuses empty, alias, and path forms', () => {
     expect(
       workspaceDependencyNames({
         dependencies: { a: 'workspace:*', b: 'workspace:^', c: '^1.0.0' },
+        devDependencies: { a: 'workspace:*', d: 'workspace:~' },
       }),
-    ).toEqual(['a', 'b']);
+    ).toEqual(['a', 'b', 'd']);
+    expect(() => workspaceDependencyNames({ dependencies: { a: 'workspace:' } })).toThrow(/alias/);
     expect(() => workspaceDependencyNames({ dependencies: { a: 'workspace:other@*' } })).toThrow(
       /alias/,
     );
@@ -44,7 +54,7 @@ describe('workspaceDependencyNames', () => {
 });
 
 describe('toPackages', () => {
-  it('resolves dependsOn by name and refuses duplicates', () => {
+  it('resolves dependsOn by name and refuses duplicates and unknown workspace deps', () => {
     const packages = toPackages(
       new Map([
         ['packages/a', { name: '@x/a', dependencies: { '@x/b': 'workspace:*' } }],
@@ -59,7 +69,12 @@ describe('toPackages', () => {
           ['p/b', { name: 'dup' }],
         ]),
       ),
-    ).toThrow(/two/);
+    ).toThrow(/two workspace packages are named dup/);
+    expect(() =>
+      toPackages(
+        new Map([['p/a', { name: '@x/a', dependencies: { '@x/missing': 'workspace:*' } }]]),
+      ),
+    ).toThrow(/@x\/missing, which is not a workspace package/);
   });
 });
 
@@ -151,12 +166,42 @@ describe('parseLockfile', () => {
   });
 });
 
+describe('parseWorkspaceLockfile', () => {
+  it('parses a single-document lockfile directly', () => {
+    const lock = parseWorkspaceLockfile("lockfileVersion: '9.0'\npackages:\n  a@1: {}\n");
+    expect(lock.packages).toEqual({ 'a@1': {} });
+  });
+
+  it('selects the unique workspace document in a multi-document lockfile', () => {
+    const multiDoc = [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .: {}',
+      '---',
+      "lockfileVersion: '9.0'",
+      'settings:',
+      '  autoInstallPeers: true',
+      'packages:',
+      '  vite@8: {}',
+    ].join('\n');
+    expect(parseWorkspaceLockfile(multiDoc).packages).toEqual({ 'vite@8': {} });
+  });
+
+  it('rejects multi-document lockfiles without a unique settings document and invalid YAML', () => {
+    const none = "lockfileVersion: '9.0'\n---\nlockfileVersion: '9.0'\n";
+    expect(() => parseWorkspaceLockfile(none)).toThrow(/no unique workspace lockfile document/);
+    const two = "lockfileVersion: '9.0'\nsettings: {}\n---\nlockfileVersion: '9.0'\nsettings: {}\n";
+    expect(() => parseWorkspaceLockfile(two)).toThrow(/no unique workspace lockfile document/);
+    expect(() => parseWorkspaceLockfile('packages: [unclosed')).toThrow(/Flow sequence/);
+  });
+});
+
 describe('assertOnlyPruned', () => {
   const before = parseLockfile({
-    packages: { 'a@1': { x: 1 }, 'b@1': { x: 1 } },
-    snapshots: { 'a@1': {}, 'b@1': {} },
+    packages: { 'a@1': { x: 1, optional: true, dev: true }, 'b@1': { x: 1 } },
+    snapshots: { 'a@1': { optional: true }, 'b@1': {} },
   });
-  it('accepts a subset', () => {
+  it('accepts a subset and ignores optional/dev reachability marks', () => {
     expect(() =>
       assertOnlyPruned(
         before,
@@ -269,18 +314,40 @@ describe('assertOnlyPruned importers', () => {
       snapshots: { 'zod@4.2.0': {} },
     });
     expect(() => assertOnlyPruned(before, switched, importerOf)).toThrow(/re-resolved zod/);
+    const rekeyedPeer = parseLockfile({
+      importers: {
+        'packages/a': { dependencies: { zod: { specifier: '^4', version: '4.1.0(p@1)' } } },
+      },
+      packages: { 'zod@4.1.0': {} },
+      snapshots: { 'zod@4.1.0': {} },
+    });
+    expect(() => assertOnlyPruned(before, rekeyedPeer, importerOf)).not.toThrow();
+    const added = parseLockfile({
+      importers: {
+        'packages/a': { dependencies: { extra: { specifier: '^1', version: '1.0.0' } } },
+      },
+      packages: {},
+      snapshots: {},
+    });
+    expect(() => assertOnlyPruned(before, added, importerOf)).toThrow(
+      /re-resolved extra in packages\/a: absent → 1\.0\.0/,
+    );
   });
 });
 
 describe('reachablePatches', () => {
-  it('finds a patched version in the pruned packages', () => {
+  it('finds exact and peer-suffixed patched versions in the pruned packages', () => {
     const after = parseLockfile({
-      packages: { 'lib@1.2.3(peer@1)': {}, 'other@1': {} },
+      packages: { 'lib@1.2.3(peer@1)': {}, 'exact@2.0.0': {}, 'other@1': {} },
       snapshots: {},
     });
-    expect(reachablePatches(after, { 'lib@1.2.3': 'p.patch', 'gone@1': 'g.patch' })).toEqual([
-      'lib@1.2.3',
-    ]);
+    expect(
+      reachablePatches(after, {
+        'lib@1.2.3': 'p.patch',
+        'exact@2.0.0': 'e.patch',
+        'gone@1': 'g.patch',
+      }),
+    ).toEqual(['lib@1.2.3', 'exact@2.0.0']);
   });
 });
 

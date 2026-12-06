@@ -18,6 +18,8 @@ describe('typescript plugin', () => {
     'tsconfig.base.json': 'tsconfig.base.json',
     'packages/a/tsconfig.json': 'projects/x/packages/a/tsconfig.json',
     'packages/b/tsconfig.json': 'projects/x/packages/b/tsconfig.json',
+    'packages/shared/tsconfig.json': 'packages/shared/tsconfig.json',
+    'internal/util/tsconfig.json': 'packages/util/tsconfig.json',
     'tsconfig.json': 'projects/x/tsconfig.json',
   });
 
@@ -36,18 +38,40 @@ describe('typescript plugin', () => {
     );
   });
 
-  it('re-points directory references', () => {
+  it('re-points extensionless extends and extends arrays while leaving package specifiers alone', () => {
+    const extensionless = transform(
+      {
+        privatePath: 'projects/x/packages/a/tsconfig.build.json',
+        publicPath: 'packages/a/tsconfig.build.json',
+        content: '{ "extends": "../../../../tsconfig.base" }',
+      },
+      resolver,
+    );
+    expect(extensionless).toBe('{ "extends": "../../tsconfig.base" }');
+
+    const extendsArray = transform(
+      {
+        privatePath: 'projects/x/packages/a/tsconfig.json',
+        publicPath: 'packages/a/tsconfig.json',
+        content: '{ "extends": ["../../../../tsconfig.base.json", "@tsconfig/node24"] }',
+      },
+      resolver,
+    );
+    expect(extendsArray).toBe('{ "extends": ["../../tsconfig.base.json", "@tsconfig/node24"] }');
+  });
+
+  it('re-points directory and file references across moved roots', () => {
     const out = transform(
       {
         privatePath: 'projects/x/tsconfig.json',
         publicPath: 'tsconfig.json',
         content:
-          '{ "files": [], "references": [{ "path": "./packages/a" }, { "path": "./packages/b/tsconfig.json" }] }',
+          '{ "files": [], "references": [{ "path": "../../packages/shared" }, { "path": "../../packages/util/tsconfig.json" }, { "path": "./packages/a" }] }',
       },
       resolver,
     );
     expect(out).toBe(
-      '{ "files": [], "references": [{ "path": "./packages/a" }, { "path": "./packages/b/tsconfig.json" }] }',
+      '{ "files": [], "references": [{ "path": "./packages/shared" }, { "path": "./internal/util/tsconfig.json" }, { "path": "./packages/a" }] }',
     );
   });
 
@@ -61,18 +85,22 @@ describe('typescript plugin', () => {
         },
         resolver,
       ),
-    ).toThrow(/not ejected/);
+    ).toThrow(/nope\.json is referenced but not ejected/);
   });
 
-  it('leaves package specifiers and non-tsconfig files alone', () => {
-    const file = {
+  it('leaves package specifiers and non-tsconfig files untouched', () => {
+    const packageExtends = {
       privatePath: 'projects/x/packages/a/tsconfig.json',
       publicPath: 'packages/a/tsconfig.json',
       content: '{ "extends": "@tsconfig/node24" }',
     };
-    expect(transform(file, resolver)).toBe(file.content);
-    expect(transform({ ...file, publicPath: 'packages/a/other.json' }, resolver)).toBe(
-      file.content,
-    );
+    expect(transform(packageExtends, resolver)).toBe(packageExtends.content);
+
+    const nonTsconfig = {
+      privatePath: 'projects/x/packages/a/other.json',
+      publicPath: 'packages/a/other.json',
+      content: '{ "extends": "../../../../tsconfig.base.json" }',
+    };
+    expect(transform(nonTsconfig, resolver)).toBe(nonTsconfig.content);
   });
 });

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { findLocalLeaks, localLeaks } from './index.ts';
 
+const runScan = (options?: Parameters<typeof localLeaks>[0]) => {
+  const { scan } = localLeaks(options);
+  if (scan === undefined) throw new Error('localLeaks() has no scan hook');
+  return scan;
+};
+
 const machine = {
   homedir: '/Users/testuser',
   repoRoot: '/Users/testuser/work/fishballapps',
@@ -89,6 +95,7 @@ describe('findLocalLeaks', () => {
               "const a = '/Users/';",
               "const b = '/home/';",
               "const c = 'docs/Users/guide.md';",
+              "const url = 'https://example.com/home/about';",
               "const d = 'C:\\\\Users\\\\';",
               "const e = 'C:/Users/';",
             ].join('\n'),
@@ -98,6 +105,20 @@ describe('findLocalLeaks', () => {
       );
 
       expect(leaks).toEqual([]);
+    });
+
+    it('trims trailing slashes and matches regex metacharacters in repoRoot literally', () => {
+      const leaks = findLocalLeaks(
+        [
+          { path: 'hit.txt', content: 'in /srv/repo+1(a)/src' },
+          { path: 'miss.txt', content: 'in /srv/repoooo1a/src' },
+        ],
+        { homedir: '', repoRoot: '/srv/repo+1(a)/' },
+      );
+
+      expect(leaks).toEqual([
+        { path: 'hit.txt', line: 1, rule: 'path', isSecret: false, excerpt: '/srv/repo+1(a)' },
+      ]);
     });
 
     it('skips empty or root homedir/repoRoot', () => {
@@ -176,7 +197,10 @@ describe('private terms', () => {
   it('finds a term as a whole word in any letter case, in content and in the path', () => {
     const leaks = findLocalLeaks(
       [
-        { path: 'src/acme-billing.ts', content: 'clean\n// built for Acme, not acmetool\nAcme.x' },
+        {
+          path: 'src/acme-billing.ts',
+          content: 'clean\n// built for Acme, not acmetool\nAcme.x\nconst foo_acme = 1;',
+        },
         { path: 'src/clean.ts', content: 'const word = "acmetool";' },
       ],
       { ...machine, terms: ['acme'] },
@@ -204,28 +228,41 @@ describe('private terms', () => {
         isSecret: true,
         excerpt: 'Acme',
       },
+      {
+        path: 'src/acme-billing.ts',
+        line: 4,
+        rule: 'private-term',
+        isSecret: true,
+        excerpt: 'acme',
+      },
     ]);
   });
 
-  it('matches a term literally, not as a pattern', () => {
-    const leaks = findLocalLeaks([{ path: 'a.txt', content: 'a.c and abc and (x)' }], {
-      ...machine,
-      terms: ['a.c', '(x)'],
-    });
+  it('matches terms literally on separate lines, not as regex patterns', () => {
+    const leaks = findLocalLeaks(
+      [{ path: 'a.txt', content: ['a.c', 'abc', 'x', '(x)'].join('\n') }],
+      {
+        ...machine,
+        terms: ['a.c', '(x)'],
+      },
+    );
 
-    expect(leaks.map(leak => leak.excerpt)).toEqual(['a.c']);
+    expect(leaks).toEqual([
+      { path: 'a.txt', line: 1, rule: 'private-term', isSecret: true, excerpt: 'a.c' },
+      { path: 'a.txt', line: 4, rule: 'private-term', isSecret: true, excerpt: '(x)' },
+    ]);
   });
 
   it('finds nothing with no terms', () => {
     expect(findLocalLeaks([{ path: 'a.txt', content: 'acme' }], machine)).toEqual([]);
   });
 
-  it('is on when the plugin is given terms, and hides all but four characters of the term', async () => {
+  it('marks private-term findings as secret so core redacts them', async () => {
     const files = [{ path: 'a.txt', content: 'secretproject here' }];
     const source = { root: '/srv/private-repo', sha: 'abc' };
 
-    expect(await localLeaks().scan?.({ files, source })).toEqual([]);
-    expect(await localLeaks({ terms: ['secretproject'] }).scan?.({ files, source })).toEqual([
+    expect(await runScan()({ files, source })).toEqual([]);
+    expect(await runScan({ terms: ['secretproject'] })({ files, source })).toEqual([
       { path: 'a.txt', line: 1, rule: 'private-term', excerpt: 'secretproject', isSecret: true },
     ]);
   });
@@ -234,9 +271,7 @@ describe('private terms', () => {
 describe('localLeaks', () => {
   it('scans for the private repo root it is handed', async () => {
     const files = [{ path: 'a.txt', content: 'see /srv/private-repo/projects/x' }];
-    expect(
-      await localLeaks().scan?.({ files, source: { root: '/srv/private-repo', sha: 'abc' } }),
-    ).toEqual([
+    expect(await runScan()({ files, source: { root: '/srv/private-repo', sha: 'abc' } })).toEqual([
       { path: 'a.txt', line: 1, rule: 'path', excerpt: '/srv/private-repo', isSecret: false },
     ]);
   });

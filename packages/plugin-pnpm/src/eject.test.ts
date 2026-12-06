@@ -4,10 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { defineExport, eject } from '@openrepo/cli';
 import { typescript } from '@openrepo/plugin-typescript';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
 import { pnpm } from './index.ts';
 import { parseWorkspaceLockfile } from './lockfile.ts';
+
+vi.setConfig({ testTimeout: 30_000 });
 
 // A whole eject of a fixture monorepo through the real pnpm + typescript plugins, ending in a
 // frozen offline install of the result. The fixture has no external dependencies; the initial
@@ -36,7 +38,6 @@ beforeEach(() => {
 });
 afterEach(() => {
   rmSync(root, { recursive: true, force: true });
-  rmSync(out, { recursive: true, force: true });
 });
 
 describe('pnpm + typescript end to end', () => {
@@ -82,7 +83,7 @@ describe('pnpm + typescript end to end', () => {
         include: ['*.ts'],
       }),
     });
-    pnpmExec(root, 'install', '--lockfile-only');
+    pnpmExec(root, 'install', '--lockfile-only', '--prefer-offline');
     git(root, 'init', '-q', '--initial-branch=main');
     git(root, 'add', '-A');
     git(root, 'commit', '-q', '-m', 'fixture');

@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ScannedFile } from '@openrepo/cli';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { gitCommit } from './index.ts';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { type GitCommitOptions, gitCommit } from './index.ts';
 
 // Every test drives real git through whole ejects, some 20 git processes each, so its time is
 // mostly process start-up: well under 5 s on Linux, but past it on a Mac busy running every
@@ -40,14 +40,21 @@ const AUTHORS = [
   { name: 'Test Author', email: 'test@example.com' },
   { name: 'Second', email: 'second@example.com' },
 ] as const;
+const runPostExport = (options: GitCommitOptions, context: ReturnType<typeof ctx>) => {
+  const { postExport } = gitCommit(options);
+  if (postExport === undefined) throw new Error('gitCommit() has no postExport hook');
+  return postExport(context);
+};
 const commit = (
   branch: string,
-  message: Parameters<typeof gitCommit>[0]['message'] = 'v1',
+  message: GitCommitOptions['message'] = 'v1',
   content = 'a',
-) =>
-  gitCommit({ remote, branch, dir: 'repo', message, authors: AUTHORS }).postExport?.(
-    ctx({ 'a.txt': content, '.gitignore': 'ignored.txt', 'ignored.txt': 'kept' }),
-  );
+  files: Record<string, string> = {
+    'a.txt': content,
+    '.gitignore': 'ignored.txt',
+    'ignored.txt': 'kept',
+  },
+) => runPostExport({ remote, branch, dir: 'repo', message, authors: AUTHORS }, ctx(files));
 const log = (ref: string) => git(repo, 'log', '--format=%s', ref);
 
 beforeEach(() => {
@@ -99,12 +106,39 @@ describe('gitCommit', () => {
     await expect(commit('main', 'v3\n\nref-hash: abc', 'again')).rejects.toThrow(/ref-hash/);
   });
 
-  it('fast-forwards an existing checkout to the remote and bases a new branch on the default', async () => {
-    await commit('main');
+  it('removes files that were dropped from the next snapshot', async () => {
+    await commit('main', 'v1', 'a', { 'a.txt': 'a', 'removed.txt': 'bye' });
+    await commit('main', 'v2', 'a', { 'a.txt': 'a' });
+    expect(git(repo, 'ls-files').split('\n')).toEqual(['a.txt']);
+  });
+
+  it('fast-forwards a stale existing checkout, refuses a diverged remote, and bases a new branch on the default', async () => {
+    await commit('main', 'v1', 'a');
     git(repo, 'push', '-q', 'origin', 'main');
+
+    // Another clone advances origin/main while `repo` stays at v1.
+    const other = join(root, 'other');
+    await runPostExport(
+      { remote, branch: 'main', dir: other, message: 'v2', authors: AUTHORS },
+      ctx({ 'a.txt': 'b' }),
+    );
+    git(other, 'push', '-q', 'origin', 'main');
+
+    await commit('main', 'v3', 'c');
+    expect(log('HEAD')).toBe('v3\nv2\nv1');
+
+    // Diverge origin/main from `repo`'s unpushed v3.
+    await runPostExport(
+      { remote, branch: 'main', dir: other, message: 'v2b', authors: AUTHORS },
+      ctx({ 'a.txt': 'other' }),
+    );
+    git(other, 'push', '-q', 'origin', 'main');
+    await expect(commit('main', 'v4', 'd')).rejects.toThrow(/merge.*--ff-only/);
+    expect(log('HEAD')).toBe('v3\nv2\nv1');
+
     rmSync(repo, { recursive: true, force: true });
-    await commit('release', 'v2', 'changed');
-    expect(log('HEAD')).toBe('v2\nv1');
+    await commit('release', 'rel', 'r');
+    expect(log('HEAD')).toBe('rel\nv2b\nv2\nv1');
     expect(git(repo, 'branch', '--show-current')).toBe('release');
   });
 
@@ -124,10 +158,22 @@ describe('gitCommit', () => {
     await expect(commit('main')).rejects.toThrow(/not a clone/);
   });
 
-  it('refuses a commit message a scan plugin flags, and a fixed one then commits', async () => {
+  it('refuses a commit message or author a scan plugin flags, and a fixed one then commits', async () => {
     await expect(commit('main', 'fix: read /Users/alice/private-repo')).rejects.toThrow(
       /commit message would leak: fake\/path \/Users\/alice/,
     );
+    await expect(
+      runPostExport(
+        {
+          remote,
+          branch: 'main',
+          dir: 'repo',
+          message: 'clean message',
+          authors: [{ name: '/Users/alice', email: 'test@example.com' }],
+        },
+        ctx({ 'a.txt': 'a' }),
+      ),
+    ).rejects.toThrow(/commit message would leak: fake\/path \/Users\/alice/);
     expect(git(repo, 'rev-list', '--all', '--count')).toBe('0');
     await commit('main', 'fix: read the private repo');
     expect(git(repo, 'rev-list', '--all', '--count')).toBe('1');
@@ -140,11 +186,12 @@ describe('gitCommit', () => {
       remote.replaceAll(/[^a-zA-Z0-9]+/g, '-').replace(/-git$/, ''),
     );
     rmSync(expected, { recursive: true, force: true });
-    await gitCommit({ remote, branch: 'main', message: 'v1', authors: AUTHORS }).postExport?.(
+    onTestFinished(() => rmSync(expected, { recursive: true, force: true }));
+    await runPostExport(
+      { remote, branch: 'main', message: 'v1', authors: AUTHORS },
       ctx({ 'a.txt': 'a' }),
     );
     expect(existsSync(join(expected, 'a.txt'))).toBe(true);
-    rmSync(expected, { recursive: true, force: true });
   });
 });
 
@@ -173,14 +220,17 @@ describe('gitCommit tag', () => {
     files: Record<string, string>,
     { tag }: { tag?: string } = {},
   ) => {
-    await gitCommit({
-      remote,
-      branch: 'main',
-      dir: repo,
-      message: `eject ${Object.values(files).join('')}`,
-      authors: AUTHORS,
-      ...(tag === undefined ? {} : { tag: { name: tag, reachableFrom: 'main' } }),
-    }).postExport?.(ctx(files, { root: priv, sha }));
+    await runPostExport(
+      {
+        remote,
+        branch: 'main',
+        dir: repo,
+        message: `eject ${Object.values(files).join('')}`,
+        authors: AUTHORS,
+        ...(tag !== undefined && { tag: { name: tag, reachableFrom: 'main' } }),
+      },
+      ctx(files, { root: priv, sha }),
+    );
     git(repo, 'push', '-q', 'origin', 'main', ...(tag === undefined ? [] : [`refs/tags/${tag}`]));
   };
   const publicTag = (name: string) => git(remote, 'rev-parse', `refs/tags/${name}^{commit}`);
@@ -354,17 +404,36 @@ describe('gitCommit tag', () => {
     expect(git(repo, 'status', '--porcelain')).toBe('');
   });
 
+  it('picks the matching commit by ancestry when a revert leaves two commits with the same tree', async () => {
+    const c1 = privCommit('c1');
+    await run(c1, A);
+    const c2 = privCommit('c2');
+    await run(c2, B);
+    const c3 = privCommit('c3-revert');
+    await run(c3, A);
+    const c4 = privCommit('c4');
+    await run(c4, C);
+
+    await run(c3, A, { tag: 'v2.0.0' });
+    await run(c1, A, { tag: 'v1.0.0' });
+    expect(publicTag('v2.0.0')).toBe(git(remote, 'rev-parse', 'main~1'));
+    expect(publicTag('v1.0.0')).toBe(git(remote, 'rev-parse', 'main~3'));
+  });
+
   it('lets another branch rewind to an older commit', async () => {
     const c1 = privCommit('c1');
     const c2 = privCommit('c2');
     const onBranch = (sha: string, files: Record<string, string>) =>
-      gitCommit({
-        remote,
-        branch: 'pr/1',
-        dir: repo,
-        message: 'pending',
-        authors: AUTHORS,
-      }).postExport?.(ctx(files, { root: priv, sha }));
+      runPostExport(
+        {
+          remote,
+          branch: 'pr/1',
+          dir: repo,
+          message: 'pending',
+          authors: AUTHORS,
+        },
+        ctx(files, { root: priv, sha }),
+      );
     await run(c1, A);
     await onBranch(c2, B);
     await onBranch(c1, A);

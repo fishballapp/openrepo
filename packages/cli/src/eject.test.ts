@@ -8,14 +8,17 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineExport } from './config.ts';
-import { eject } from './eject.ts';
+import { eject, ejectFile } from './eject.ts';
 import type { Plugin } from './plugin.ts';
+
+vi.setConfig({ testTimeout: 30_000 });
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -86,7 +89,7 @@ const commit = (files: Record<string, string | Uint8Array>) => {
 };
 
 describe('eject', () => {
-  it('selects at HEAD, closes over deps, strips root, keeps modes, ignores the working tree', async () => {
+  it('selects at HEAD, closes over deps, strips root, keeps modes, and ignores unstaged and staged edits', async () => {
     commit({
       'projects/x/README.md': 'x',
       'projects/x/packages/a/deps.txt': 'packages/shared\n',
@@ -101,8 +104,9 @@ describe('eject', () => {
     git(root, 'add', '-A');
     git(root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'mode');
     writeFileSync(join(root, 'projects/x/README.md'), 'UNSTAGED EDIT');
+    writeFileSync(join(root, 'projects/x/STAGED.txt'), 'STAGED ADDITION');
+    git(root, 'add', 'projects/x/STAGED.txt');
 
-    const generated: string[] = [];
     let exported: readonly string[] = [];
     await eject({
       configDir: root,
@@ -122,7 +126,6 @@ describe('eject', () => {
                 : file.content,
             generate: async ({ emit, packages }) => {
               emit({ path: 'generated.txt', content: packages.map(p => p.dir).join(',') });
-              generated.push('generated.txt');
             },
             postExport: async ({ files }) => {
               exported = files;
@@ -162,12 +165,89 @@ describe('eject', () => {
         dryRun: true,
         config: defineExport({
           root: 'projects/x',
+          outDir: join(root, 'out'),
           include: ['projects/x'],
           exclude: ['packages/shared/deps.txt'],
           plugins: [depsPlugin],
         }),
       }),
-    ).rejects.toThrow(/excluded/);
+    ).rejects.toThrow(
+      /projects\/x\/packages\/a depends on packages\/shared \(packages\/shared\) but its manifest is excluded/,
+    );
+  });
+
+  it('writes outDir and skips postExport on dryRun', async () => {
+    commit({ 'projects/x/a.txt': 'a' });
+    const outDir = join(root, 'out');
+    let postExportRan = false;
+
+    await eject({
+      configDir: root,
+      dryRun: true,
+      config: defineExport({
+        root: 'projects/x',
+        outDir,
+        include: ['projects/x'],
+        plugins: [
+          {
+            name: 'tracker',
+            postExport: async () => {
+              postExportRan = true;
+            },
+          },
+        ],
+      }),
+    });
+
+    expect(tree(outDir)).toEqual(['a.txt']);
+    expect(postExportRan).toBe(false);
+  });
+
+  it('refuses symlinks, export-ignore files, and untracked files-map entries', async () => {
+    commit({ 'projects/x/a.txt': 'a' });
+    await expect(
+      eject({
+        configDir: root,
+        dryRun: true,
+        config: defineExport({
+          root: 'projects/x',
+          outDir: join(root, 'out'),
+          include: ['projects/x'],
+          files: { 'missing.txt': 'missing.txt' },
+        }),
+      }),
+    ).rejects.toThrow(/missing\.txt is not a tracked file or directory at HEAD/);
+
+    commit({
+      'projects/x/.gitattributes': 'ignored.txt export-ignore\n',
+      'projects/x/ignored.txt': 'secret',
+    });
+    await expect(
+      eject({
+        configDir: root,
+        dryRun: true,
+        config: defineExport({
+          root: 'projects/x',
+          outDir: join(root, 'out'),
+          include: ['projects/x'],
+        }),
+      }),
+    ).rejects.toThrow(/export-ignore/);
+
+    symlinkSync('a.txt', join(root, 'projects/x/link.txt'));
+    git(root, 'add', 'projects/x/link.txt');
+    git(root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'symlink');
+    await expect(
+      eject({
+        configDir: root,
+        dryRun: true,
+        config: defineExport({
+          root: 'projects/x',
+          outDir: join(root, 'out'),
+          include: ['projects/x/link.txt'],
+        }),
+      }),
+    ).rejects.toThrow(/projects\/x\/link\.txt is a symlink/);
   });
 
   it('empties only a dir it wrote itself, unless emptyOutDir says otherwise', async () => {
@@ -199,26 +279,53 @@ describe('eject', () => {
     expect(existsSync(join(foreign, 'a.txt'))).toBe(true);
   });
 
-  it('refuses a generator that overwrites a selected file or leaves undeclared files', async () => {
+  it('enforces generator ownership and manifest boundaries while allowing self re-emit', async () => {
     commit({ 'projects/x/a.txt': 'a' });
-    const attempt = (plugin: Plugin) =>
+    const outDir = join(root, 'out');
+    const attempt = (plugins: Plugin[]) =>
       eject({
         configDir: root,
         dryRun: true,
-        config: defineExport({ root: 'projects/x', include: ['projects/x'], plugins: [plugin] }),
+        config: defineExport({ root: 'projects/x', outDir, include: ['projects/x'], plugins }),
       });
     await expect(
-      attempt({
-        name: 'over',
-        generate: async ({ emit }) => emit({ path: 'a.txt', content: 'x' }),
-      }),
-    ).rejects.toThrow(/overwrite/);
+      attempt([
+        { name: 'over', generate: async ({ emit }) => emit({ path: 'a.txt', content: 'x' }) },
+      ]),
+    ).rejects.toThrow(/over tried to overwrite selected file a\.txt/);
     await expect(
-      attempt({
-        name: 'sneak',
-        generate: async ({ staging }) => writeFileSync(join(staging, 'sneaky.txt'), 'x'),
-      }),
-    ).rejects.toThrow(/no one declared/);
+      attempt([
+        { name: 'first', generate: async ({ emit }) => emit({ path: 'gen.txt', content: '1' }) },
+        { name: 'second', generate: async ({ emit }) => emit({ path: 'gen.txt', content: '2' }) },
+      ]),
+    ).rejects.toThrow(/second tried to overwrite gen\.txt, generated by first/);
+    await expect(
+      attempt([
+        {
+          name: 'escape',
+          generate: async ({ emit }) => emit({ path: '../escape.txt', content: 'x' }),
+        },
+      ]),
+    ).rejects.toThrow(/escapes the tree/);
+    await expect(
+      attempt([
+        {
+          name: 'sneak',
+          generate: async ({ staging }) => writeFileSync(join(staging, 'sneaky.txt'), 'x'),
+        },
+      ]),
+    ).rejects.toThrow(/no one declared: sneaky\.txt/);
+
+    await attempt([
+      {
+        name: 'rewrite',
+        generate: async ({ emit }) => {
+          emit({ path: 'gen.txt', content: 'pass1' });
+          emit({ path: 'gen.txt', content: 'pass2' });
+        },
+      },
+    ]);
+    expect(readFileSync(join(outDir, 'gen.txt'), 'utf8')).toBe('pass2');
   });
 
   it('throws on a leak, does not create outDir, and does not run postExport', async () => {
@@ -251,10 +358,12 @@ describe('eject', () => {
     expect(postExportRan).toBe(false);
   });
 
-  it('hands scanners a binary file as latin1 and UTF-16 by its byte order mark', async () => {
+  it('hands scanners a binary file as latin1 and UTF-16 LE/BE by byte order mark', async () => {
+    const utf16be = Buffer.from('LEAK', 'utf16le').swap16();
     commit({
       'projects/x/data.bin': Buffer.from([0, 1, ...Buffer.from(' LEAK '), 255]),
-      'projects/x/utf16.txt': Buffer.concat([
+      'projects/x/utf16be.txt': Buffer.concat([Buffer.from([0xfe, 0xff]), utf16be]),
+      'projects/x/utf16le.txt': Buffer.concat([
         Buffer.from([0xff, 0xfe]),
         Buffer.from('LEAK', 'utf16le'),
       ]),
@@ -271,7 +380,9 @@ describe('eject', () => {
           plugins: [leakScan],
         }),
       }),
-    ).rejects.toThrow(/data\.bin:1 {2}words\/leak {2}LEAK\n {2}utf16\.txt:1 {2}words\/leak/);
+    ).rejects.toThrow(
+      /data\.bin:1 {2}words\/leak {2}LEAK\n {2}utf16be\.txt:1 {2}words\/leak {2}LEAK\n {2}utf16le\.txt:1 {2}words\/leak/,
+    );
   });
 
   it('cuts a secret finding to 4 characters', async () => {
@@ -372,8 +483,8 @@ describe('eject', () => {
     ).rejects.toThrow(/clean\.txt:1 {2}words\/leak {2}LEAK\n {2}generated\.txt:1/);
   });
 
-  it('hands postExport a scan for text outside the tree', async () => {
-    commit({ 'projects/x/clean.txt': 'clean' });
+  it('hands postExport a scan that redacts secrets and ignores allowLeaks', async () => {
+    commit({ 'projects/x/allowed.txt': 'LEAK' });
     let findings: unknown;
 
     await eject({
@@ -383,12 +494,20 @@ describe('eject', () => {
         root: 'projects/x',
         outDir: join(root, 'out'),
         include: ['projects/x'],
+        allowLeaks: [{ path: '**', rule: 'words/leak' }],
         plugins: [
           leakScan,
           {
+            name: 'tokens',
+            scan: async ({ files }) =>
+              files
+                .filter(({ content }) => content.includes('ghp_secret'))
+                .map(({ path }) => ({ path, line: 1, rule: 'github', excerpt: 'ghp_secret' })),
+          },
+          {
             name: 'committer',
             postExport: async ({ scan }) => {
-              findings = await scan([{ path: 'commit message', content: 'fix\nLEAK' }]);
+              findings = await scan([{ path: 'commit message', content: 'ghp_secret\nLEAK' }]);
             },
           },
         ],
@@ -397,6 +516,17 @@ describe('eject', () => {
 
     expect(findings).toEqual([
       { path: 'commit message', line: 2, rule: 'words/leak', excerpt: 'LEAK', isSecret: false },
+      { path: 'commit message', line: 1, rule: 'tokens/github', excerpt: 'ghp_…' },
     ]);
+  });
+
+  it('rejects config files with no default export or an invalid schema in ejectFile', async () => {
+    const noDefault = join(root, 'empty.config.mjs');
+    writeFileSync(noDefault, 'export const notDefault = 1;\n');
+    await expect(ejectFile(noDefault, { dryRun: true })).rejects.toThrow(/has no default export/);
+
+    const badSchema = join(root, 'bad.config.mjs');
+    writeFileSync(badSchema, 'export default { root: "../escape", include: [] };\n');
+    await expect(ejectFile(badSchema, { dryRun: true })).rejects.toThrow(/relative forward-slash/);
   });
 });

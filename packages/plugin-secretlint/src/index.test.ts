@@ -1,9 +1,10 @@
 import { generateKeyPairSync } from 'node:crypto';
+import type { SecretLintRuleCreator } from '@secretlint/types';
 import { describe, expect, it } from 'vitest';
-import { secretlint } from './index.ts';
+import { type SecretlintOptions, secretlint } from './index.ts';
 
-const scan = async (files: Record<string, string>) => {
-  const { scan } = secretlint();
+const scan = async (files: Record<string, string>, options?: SecretlintOptions) => {
+  const { scan } = secretlint(options);
   if (scan === undefined) throw new Error('secretlint() has no scan hook');
   return scan({
     files: Object.entries(files).map(([path, content]) => ({ path, content })),
@@ -55,10 +56,16 @@ describe('secretlint', () => {
     ]);
   });
 
-  it('finds nothing in ordinary code', async () => {
+  it('finds nothing in ordinary code or malformed Google API key lookalikes', async () => {
     expect(
       await scan({
-        'src/index.ts': "export const url = 'https://github.com/fishballapp/openrepo';\n",
+        'src/index.ts': [
+          "export const url = 'https://github.com/fishballapp/openrepo';",
+          `export const tooLong = 'AIza${fake(36)}';`,
+          `export const prefixed = 'xAIza${fake(35)}';`,
+          `export const hyphenBefore = '-AIza${fake(35)}';`,
+          `export const hyphenAfter = 'AIza${fake(35)}-';`,
+        ].join('\n'),
         'keys/public.pem': '-----BEGIN PUBLIC KEY-----\n',
       }),
     ).toEqual([]);
@@ -67,6 +74,40 @@ describe('secretlint', () => {
   it('still finds a secret under a secretlint-disable comment', async () => {
     const token = `ghp_${fake(36)}`;
     const content = `// secretlint-disable\nexport const key = '${token}';\n`;
-    expect(await scan({ 'src/config.ts': content })).toMatchObject([{ line: 2, rule: 'github' }]);
+    expect(await scan({ 'src/config.ts': content })).toEqual([
+      { path: 'src/config.ts', line: 2, rule: 'github', excerpt: token },
+    ]);
+  });
+
+  it('runs caller-supplied custom rules alongside the preset', async () => {
+    const customRule: SecretLintRuleCreator = {
+      messages: { FOUND: { en: () => 'found custom marker' } },
+      meta: {
+        id: 'custom-marker',
+        recommended: true,
+        type: 'scanner',
+        supportedContentTypes: ['text'],
+      },
+      create(context) {
+        const t = context.createTranslator(customRule.messages);
+        return {
+          file(source) {
+            const index = source.content.indexOf('CUSTOM_SECRET');
+            if (index !== -1) {
+              context.report({
+                message: t('FOUND'),
+                range: [index, index + 'CUSTOM_SECRET'.length],
+              });
+            }
+          },
+        };
+      },
+    };
+    expect(
+      await scan(
+        { 'src/a.ts': 'const s = "CUSTOM_SECRET";\n' },
+        { rules: [{ id: 'custom-marker', rule: customRule }] },
+      ),
+    ).toEqual([{ path: 'src/a.ts', line: 1, rule: 'custom-marker', excerpt: 'CUSTOM_SECRET' }]);
   });
 });
