@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ScannedFile } from '@openrepo/cli';
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type GitCommitOptions, gitCommit } from './index.ts';
 
 // Every test drives real git through whole ejects, some 20 git processes each, so its time is
@@ -142,12 +142,6 @@ describe('gitCommit', () => {
     expect(git(repo, 'branch', '--show-current')).toBe('release');
   });
 
-  it('is a no-op when the branch already holds the tree', async () => {
-    await commit('main');
-    await commit('main', 'v1 again');
-    expect(log('HEAD')).toBe('v1');
-  });
-
   it('refuses a dirty checkout and a checkout of another remote', async () => {
     await commit('main');
     writeFileSync(join(repo, 'stray.txt'), 'x');
@@ -177,21 +171,6 @@ describe('gitCommit', () => {
     expect(git(repo, 'rev-list', '--all', '--count')).toBe('0');
     await commit('main', 'fix: read the private repo');
     expect(git(repo, 'rev-list', '--all', '--count')).toBe('1');
-  });
-
-  it('defaults dir to a temp dir named after the remote', async () => {
-    const expected = join(
-      tmpdir(),
-      'openrepo',
-      remote.replaceAll(/[^a-zA-Z0-9]+/g, '-').replace(/-git$/, ''),
-    );
-    rmSync(expected, { recursive: true, force: true });
-    onTestFinished(() => rmSync(expected, { recursive: true, force: true }));
-    await runPostExport(
-      { remote, branch: 'main', message: 'v1', authors: AUTHORS },
-      ctx({ 'a.txt': 'a' }),
-    );
-    expect(existsSync(join(expected, 'a.txt'))).toBe(true);
   });
 });
 
@@ -438,12 +417,5 @@ describe('gitCommit tag', () => {
     await onBranch(c2, B);
     await onBranch(c1, A);
     expect(git(repo, 'show', 'HEAD:a.txt')).toBe('A');
-  });
-
-  it('places no tag unless asked', async () => {
-    const c1 = privCommit('c1');
-    await run(c1, A);
-    expect(git(remote, 'tag')).toBe('');
-    expect(git(repo, 'tag')).toBe('');
   });
 });

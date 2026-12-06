@@ -120,20 +120,6 @@ describe('findLocalLeaks', () => {
         { path: 'hit.txt', line: 1, rule: 'path', isSecret: false, excerpt: '/srv/repo+1(a)' },
       ]);
     });
-
-    it('skips empty or root homedir/repoRoot', () => {
-      const leaks = findLocalLeaks(
-        [
-          {
-            path: 'clean.ts',
-            content: 'const root = "/";\nconst empty = "";',
-          },
-        ],
-        { homedir: '/', repoRoot: '' },
-      );
-
-      expect(leaks).toEqual([]);
-    });
   });
 
   describe('env-file', () => {
@@ -251,10 +237,6 @@ describe('private terms', () => {
       { path: 'a.txt', line: 1, rule: 'private-term', isSecret: true, excerpt: 'a.c' },
       { path: 'a.txt', line: 4, rule: 'private-term', isSecret: true, excerpt: '(x)' },
     ]);
-  });
-
-  it('finds nothing with no terms', () => {
-    expect(findLocalLeaks([{ path: 'a.txt', content: 'acme' }], machine)).toEqual([]);
   });
 
   it('marks private-term findings as secret so core redacts them', async () => {

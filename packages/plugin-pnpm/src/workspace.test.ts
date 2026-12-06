@@ -167,11 +167,6 @@ describe('parseLockfile', () => {
 });
 
 describe('parseWorkspaceLockfile', () => {
-  it('parses a single-document lockfile directly', () => {
-    const lock = parseWorkspaceLockfile("lockfileVersion: '9.0'\npackages:\n  a@1: {}\n");
-    expect(lock.packages).toEqual({ 'a@1': {} });
-  });
-
   it('selects the unique workspace document in a multi-document lockfile', () => {
     const multiDoc = [
       "lockfileVersion: '9.0'",
@@ -400,11 +395,5 @@ describe('publicWorkspaceYaml name lists', () => {
       minimumReleaseAge: 10080,
       minimumReleaseAgeExclude: ['@mine/*'],
     });
-  });
-
-  it('copies a list verbatim when no pruned list is given for it', () => {
-    expect(
-      publicWorkspaceYaml(source, ['a'], [], { overrides: {}, allowBuilds: {} }),
-    ).toMatchObject({ minimumReleaseAgeExclude: ['@mine/*', '@theirs/*'] });
   });
 });

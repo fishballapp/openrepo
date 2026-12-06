@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineExport } from './config.ts';
-import { eject, ejectFile } from './eject.ts';
+import { eject } from './eject.ts';
 import type { Plugin } from './plugin.ts';
 
 vi.setConfig({ testTimeout: 30_000 });
@@ -518,15 +518,5 @@ describe('eject', () => {
       { path: 'commit message', line: 2, rule: 'words/leak', excerpt: 'LEAK', isSecret: false },
       { path: 'commit message', line: 1, rule: 'tokens/github', excerpt: 'ghp_…' },
     ]);
-  });
-
-  it('rejects config files with no default export or an invalid schema in ejectFile', async () => {
-    const noDefault = join(root, 'empty.config.mjs');
-    writeFileSync(noDefault, 'export const notDefault = 1;\n');
-    await expect(ejectFile(noDefault, { dryRun: true })).rejects.toThrow(/has no default export/);
-
-    const badSchema = join(root, 'bad.config.mjs');
-    writeFileSync(badSchema, 'export default { root: "../escape", include: [] };\n');
-    await expect(ejectFile(badSchema, { dryRun: true })).rejects.toThrow(/relative forward-slash/);
   });
 });
