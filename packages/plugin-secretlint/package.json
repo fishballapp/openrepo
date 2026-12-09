@@ -41,7 +41,6 @@
   },
   "dependencies": {
     "@secretlint/core": "catalog:",
-    "@secretlint/secretlint-rule-preset-recommend": "catalog:",
     "@secretlint/types": "catalog:"
   },
   "peerDependencies": {

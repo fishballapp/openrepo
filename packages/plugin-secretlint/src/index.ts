@@ -1,6 +1,6 @@
 import type { Finding, Plugin } from '@openrepo/cli';
 import { lintSource } from '@secretlint/core';
-import { rules as recommended } from '@secretlint/secretlint-rule-preset-recommend';
+import { recommendedRules } from '@secretlint/core/builtin';
 import type { SecretLintCoreConfigUnionRule, SecretLintRuleCreator } from '@secretlint/types';
 
 export type SecretlintOptions = {
@@ -38,7 +38,7 @@ const googleApiKey: SecretLintRuleCreator = {
 
 // filter-comments is left out, so a `secretlint-disable` comment in the tree cannot hide a
 // finding: the only way to allow one is the config's `allowLeaks`.
-const PRESET = recommended
+const PRESET = recommendedRules
   .filter(rule => rule.meta.id !== '@secretlint/secretlint-rule-filter-comments')
   .map(rule => ({
     id: rule.meta.id,
