@@ -215,6 +215,36 @@ export const overridePackages = (key: string): string[] => key.split('>').map(pa
 // pnpm resolves `catalog:` in an override by the overridden package: `a>b@1` → `b`.
 export const overrideTarget = (key: string): string => overridePackages(key).at(-1) ?? key;
 
+/**
+ * Matches `(packageName, peerName)` pairs whose `peerDependencies` range may revert when pass 2
+ * drops overrides whose target is absent from `present`. Removal overrides (`'-'`) are excluded.
+ */
+export const matchDroppedPeerOverride = (
+  allOverrides: Readonly<Record<string, string>>,
+  keptOverrides: Readonly<Record<string, string>>,
+  present: ReadonlySet<string>,
+): ((packageName: string, peerName: string) => boolean) => {
+  const globalTargets = new Set<string>();
+  const scopedTargets = new Map<string, Set<string>>();
+  for (const [selector, spec] of Object.entries(allOverrides)) {
+    if (selector in keptOverrides || spec === '-') continue;
+    const parts = overridePackages(selector);
+    const target = parts.at(-1);
+    if (target === undefined || present.has(target)) continue;
+    if (parts.length === 1) {
+      globalTargets.add(target);
+      continue;
+    }
+    const parent = parts.at(-2);
+    if (parent === undefined || !present.has(parent)) continue;
+    const targets = scopedTargets.get(parent) ?? new Set<string>();
+    targets.add(target);
+    scopedTargets.set(parent, targets);
+  }
+  return (packageName, peerName) =>
+    globalTargets.has(peerName) || (scopedTargets.get(packageName)?.has(peerName) ?? false);
+};
+
 const catalogNameOf = (spec: string): string | null => {
   if (spec === 'catalog:') return 'default';
   if (spec.startsWith('catalog:')) return spec.slice('catalog:'.length);

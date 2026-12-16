@@ -7,6 +7,7 @@ import {
 } from './lockfile.ts';
 import {
   entryMatchesAny,
+  matchDroppedPeerOverride,
   overridePackages,
   overrideTarget,
   packageNameOf,
@@ -84,6 +85,38 @@ describe('overrideTarget', () => {
     expect(overrideTarget('docs>vite')).toBe('vite');
     expect(overrideTarget('foo@1>@scope/bar@^2')).toBe('@scope/bar');
     expect(overridePackages('foo@1>@scope/bar@^2')).toEqual(['foo', '@scope/bar']);
+  });
+});
+
+describe('matchDroppedPeerOverride', () => {
+  it('matches only dropped non-removal overrides whose target is absent and whose scope applies', () => {
+    const matcher = matchDroppedPeerOverride(
+      {
+        '@types/node': 'catalog:',
+        'expo-sqlite': 'catalog:',
+        'drizzle-orm>better-sqlite3': '^11',
+        'gone-parent>gone-peer': '^2',
+        'vitepress>vite': 'catalog:',
+        'drizzle-orm>removed-peer': '-',
+        'global-removed': '-',
+      },
+      { '@types/node': 'catalog:' },
+      new Set(['@types/node', 'drizzle-orm', 'other-pkg', 'vite']),
+    );
+    // Unscoped absent override matches any surviving package for that peer only.
+    expect(matcher('drizzle-orm', 'expo-sqlite')).toBe(true);
+    expect(matcher('other-pkg', 'expo-sqlite')).toBe(true);
+    expect(matcher('drizzle-orm', 'pg')).toBe(false);
+    // Scoped override with surviving parent and absent target matches only that parent.
+    expect(matcher('drizzle-orm', 'better-sqlite3')).toBe(true);
+    expect(matcher('other-pkg', 'better-sqlite3')).toBe(false);
+    // Scoped override whose parent is absent never exempts unrelated surviving packages.
+    expect(matcher('other-pkg', 'gone-peer')).toBe(false);
+    // Override whose target survives, kept overrides, and '-' removal overrides never match.
+    expect(matcher('other-pkg', 'vite')).toBe(false);
+    expect(matcher('other-pkg', '@types/node')).toBe(false);
+    expect(matcher('drizzle-orm', 'removed-peer')).toBe(false);
+    expect(matcher('other-pkg', 'global-removed')).toBe(false);
   });
 });
 
@@ -273,6 +306,135 @@ describe('assertOnlyPruned', () => {
       ),
     ).not.toThrow();
   });
+  it('allows existing peer ranges of dropped absent overrides to revert, while rejecting additions, deletions, and unrelated changes', () => {
+    const withOverriddenPeers = parseLockfile({
+      packages: {
+        'drizzle-orm@0.45.2': {
+          resolution: { integrity: 'sha512-aaa' },
+          peerDependencies: { 'expo-sqlite': '~58.0.18', pg: '>=8' },
+        },
+        'other@1.0.0': {
+          resolution: { integrity: 'sha512-bbb' },
+          peerDependencies: { 'expo-sqlite': '^1' },
+        },
+      },
+      snapshots: { 'drizzle-orm@0.45.2': {}, 'other@1.0.0': {} },
+    });
+    const scopedMatcher = matchDroppedPeerOverride(
+      { 'drizzle-orm>expo-sqlite': 'catalog:' },
+      {},
+      new Set(['drizzle-orm', 'other']),
+    );
+    const reverted = parseLockfile({
+      packages: {
+        'drizzle-orm@0.45.2': {
+          resolution: { integrity: 'sha512-aaa' },
+          // Reordered keys still compare structurally equal when only the matched peer reverted.
+          peerDependencies: { pg: '>=8', 'expo-sqlite': '>=14.0.0' },
+        },
+        'other@1.0.0': {
+          resolution: { integrity: 'sha512-bbb' },
+          peerDependencies: { 'expo-sqlite': '^1' },
+        },
+      },
+      snapshots: { 'drizzle-orm@0.45.2': {}, 'other@1.0.0': {} },
+    });
+    expect(() =>
+      assertOnlyPruned(withOverriddenPeers, reverted, undefined, scopedMatcher),
+    ).not.toThrow();
+    expect(() => assertOnlyPruned(withOverriddenPeers, reverted)).toThrow(/changed/);
+    // Unrelated package declaring the same peer is NOT exempted by a scoped override.
+    expect(() =>
+      assertOnlyPruned(
+        withOverriddenPeers,
+        parseLockfile({
+          packages: {
+            'other@1.0.0': {
+              resolution: { integrity: 'sha512-bbb' },
+              peerDependencies: { 'expo-sqlite': '^99' },
+            },
+          },
+          snapshots: { 'other@1.0.0': {} },
+        }),
+        undefined,
+        scopedMatcher,
+      ),
+    ).toThrow(/changed/);
+    // Adding a peer from nothing or deleting an existing peer is rejected even if matched.
+    const globalMatcher = matchDroppedPeerOverride(
+      { 'expo-sqlite': 'catalog:' },
+      {},
+      new Set(['drizzle-orm', 'no-peers']),
+    );
+    expect(() =>
+      assertOnlyPruned(
+        parseLockfile({
+          packages: { 'no-peers@1.0.0': { resolution: { integrity: 'sha512-ccc' } } },
+          snapshots: { 'no-peers@1.0.0': {} },
+        }),
+        parseLockfile({
+          packages: {
+            'no-peers@1.0.0': {
+              resolution: { integrity: 'sha512-ccc' },
+              peerDependencies: { 'expo-sqlite': '>=14.0.0' },
+            },
+          },
+          snapshots: { 'no-peers@1.0.0': {} },
+        }),
+        undefined,
+        globalMatcher,
+      ),
+    ).toThrow(/changed/);
+    expect(() =>
+      assertOnlyPruned(
+        withOverriddenPeers,
+        parseLockfile({
+          packages: {
+            'drizzle-orm@0.45.2': {
+              resolution: { integrity: 'sha512-aaa' },
+              peerDependencies: { pg: '>=8' },
+            },
+          },
+          snapshots: { 'drizzle-orm@0.45.2': {} },
+        }),
+        undefined,
+        globalMatcher,
+      ),
+    ).toThrow(/changed/);
+    // Changing an unmatched peer or resolution integrity still throws.
+    expect(() =>
+      assertOnlyPruned(
+        withOverriddenPeers,
+        parseLockfile({
+          packages: {
+            'drizzle-orm@0.45.2': {
+              resolution: { integrity: 'sha512-aaa' },
+              peerDependencies: { 'expo-sqlite': '>=14.0.0', pg: '>=9' },
+            },
+          },
+          snapshots: { 'drizzle-orm@0.45.2': {} },
+        }),
+        undefined,
+        globalMatcher,
+      ),
+    ).toThrow(/changed/);
+    expect(() =>
+      assertOnlyPruned(
+        withOverriddenPeers,
+        parseLockfile({
+          packages: {
+            'drizzle-orm@0.45.2': {
+              resolution: { integrity: 'sha512-different' },
+              peerDependencies: { 'expo-sqlite': '>=14.0.0', pg: '>=8' },
+            },
+          },
+          snapshots: { 'drizzle-orm@0.45.2': {} },
+        }),
+        undefined,
+        globalMatcher,
+      ),
+    ).toThrow(/changed/);
+  });
 });
 
 describe('assertOnlyPruned importers', () => {
@@ -326,6 +488,22 @@ describe('assertOnlyPruned importers', () => {
     });
     expect(() => assertOnlyPruned(before, added, importerOf)).toThrow(
       /re-resolved extra in packages\/a: absent → 1\.0\.0/,
+    );
+  });
+
+  it('catches root importer re-resolution under pass-2 identity mapping', () => {
+    const pass1 = parseLockfile({
+      importers: { '.': { devDependencies: { zod: { specifier: '^4', version: '4.1.0' } } } },
+      packages: { 'zod@4.1.0': {}, 'zod@4.2.0': {} },
+      snapshots: { 'zod@4.1.0': {}, 'zod@4.2.0': {} },
+    });
+    const pass2 = parseLockfile({
+      importers: { '.': { devDependencies: { zod: { specifier: '^4', version: '4.2.0' } } } },
+      packages: { 'zod@4.2.0': {} },
+      snapshots: { 'zod@4.2.0': {} },
+    });
+    expect(() => assertOnlyPruned(pass1, pass2, publicImporter => publicImporter)).toThrow(
+      /re-resolved zod in \.: 4\.1\.0 → 4\.2\.0/,
     );
   });
 });

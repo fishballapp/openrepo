@@ -1,5 +1,6 @@
 import { parseAllDocuments } from 'yaml';
 import { z } from 'zod';
+import { packageNameOf } from './workspace.ts';
 
 const Resolved = z.looseObject({ version: z.string() });
 const Importer = z.record(z.string(), z.unknown());
@@ -39,13 +40,47 @@ export const parseWorkspaceLockfile = (source: string): Lockfile => {
   return parseLockfile(workspaceDocuments[0]);
 };
 
-// `optional` / `dev` say how the graph reaches an entry, and a smaller graph reaches it differently.
-// `deprecated` is the registry's word on the version, which it can add at any time and pnpm records
-// on the next resolve. Resolution is everything else.
-const resolution = (entry: unknown) => {
-  if (typeof entry !== 'object' || entry === null) return entry;
-  const { optional: _o, dev: _d, deprecated: _dp, ...rest } = entry as Record<string, unknown>;
+const isPlainRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// `optional` / `dev` reflect graph reachability; `deprecated` can change upstream at any time.
+const stripReachabilityAndDeprecation = (entry: Record<string, unknown>) => {
+  const { optional: _o, dev: _d, deprecated: _dp, ...rest } = entry;
   return rest;
+};
+
+const peerRangesMatch = (
+  packageName: string,
+  priorPeers: unknown,
+  afterPeers: unknown,
+  isDroppedPeerOverride?: (packageName: string, peerName: string) => boolean,
+): boolean => {
+  if (!isPlainRecord(priorPeers) || !isPlainRecord(afterPeers)) {
+    return JSON.stringify(priorPeers) === JSON.stringify(afterPeers);
+  }
+  const priorKeys = Object.keys(priorPeers).toSorted();
+  const afterKeys = Object.keys(afterPeers).toSorted();
+  if (priorKeys.length !== afterKeys.length) return false;
+  return priorKeys.every((peer, index) => {
+    if (peer !== afterKeys[index]) return false;
+    if (JSON.stringify(priorPeers[peer]) === JSON.stringify(afterPeers[peer])) return true;
+    return isDroppedPeerOverride?.(packageName, peer) ?? false;
+  });
+};
+
+const packageEntriesMatch = (
+  key: string,
+  prior: unknown,
+  entry: unknown,
+  isDroppedPeerOverride?: (packageName: string, peerName: string) => boolean,
+): boolean => {
+  if (!isPlainRecord(prior) || !isPlainRecord(entry)) {
+    return JSON.stringify(prior) === JSON.stringify(entry);
+  }
+  const { peerDependencies: priorPeers, ...priorRest } = stripReachabilityAndDeprecation(prior);
+  const { peerDependencies: afterPeers, ...afterRest } = stripReachabilityAndDeprecation(entry);
+  if (JSON.stringify(priorRest) !== JSON.stringify(afterRest)) return false;
+  return peerRangesMatch(packageNameOf(key), priorPeers, afterPeers, isDroppedPeerOverride);
 };
 
 /**
@@ -58,6 +93,8 @@ export const assertOnlyPruned = (
   after: Lockfile,
   /** The private importer path a public importer path came from, for importers that existed. */
   importerOf: (publicImporter: string) => string | undefined = () => undefined,
+  /** Matches `(packageName, peerName)` pairs whose existing peer range may revert when dropped. */
+  isDroppedPeerOverride?: (packageName: string, peerName: string) => boolean,
 ): void => {
   // pnpm keys a snapshot (and an importer's `version`) as `name@version(peer@version…)`. The part
   // before the peers is the version; the peers are how this graph satisfied them, and a smaller
@@ -122,7 +159,7 @@ export const assertOnlyPruned = (
   for (const [key, entry] of Object.entries(after.packages)) {
     const prior = before.packages[key];
     if (prior === undefined) throw new Error(`lockfile prune resolved a new entry: ${key}`);
-    if (JSON.stringify(resolution(prior)) !== JSON.stringify(resolution(entry))) {
+    if (!packageEntriesMatch(key, prior, entry, isDroppedPeerOverride)) {
       throw new Error(
         `lockfile prune changed an entry: ${key}\n  before ${JSON.stringify(prior)}\n  after  ${JSON.stringify(entry)}`,
       );

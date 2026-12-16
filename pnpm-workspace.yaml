@@ -16,7 +16,6 @@ overrides:
   "@types/node": "catalog:"
 allowBuilds:
   "@biomejs/biome": true
-  esbuild: true
 catalog:
   "@biomejs/biome": ^2.6.9
   "@secretlint/core": 14.1.0

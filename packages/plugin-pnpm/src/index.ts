@@ -9,6 +9,7 @@ import {
   type KeptPolicy,
   type Manifest,
   ManifestSchema,
+  matchDroppedPeerOverride,
   overridePackages,
   PACKAGE_NAME_LISTS,
   packageNameOf,
@@ -88,8 +89,6 @@ const generate = async (
     const dir = posix.dirname(priv);
     return dir === '.' ? '.' : dir;
   };
-  const assertPruned = (after: ReturnType<typeof parseWorkspaceLockfile>) =>
-    assertOnlyPruned(before, after, importerOf);
 
   // Pass 1 carries every override so the copied lockfile still matches its own `overrides:`
   // section; pass 2 drops the ones whose target the pruned graph no longer contains.
@@ -110,7 +109,7 @@ const generate = async (
   emit({ path: 'pnpm-lock.yaml', content: readPrivate(repo, 'pnpm-lock.yaml') });
   prune(staging);
   const pass1 = parseWorkspaceLockfile(readFileSync(join(staging, 'pnpm-lock.yaml'), 'utf8'));
-  assertPruned(pass1);
+  assertOnlyPruned(before, pass1, importerOf);
 
   const patches = reachablePatches(pass1, source.patchedDependencies ?? {});
   if (patches.length > 0) {
@@ -150,7 +149,12 @@ const generate = async (
   // release-age exception a kept package still relied on would fail pnpm's check here.
   if (count(all) > count(kept)) {
     prune(staging);
-    assertPruned(parseWorkspaceLockfile(readFileSync(join(staging, 'pnpm-lock.yaml'), 'utf8')));
+    assertOnlyPruned(
+      pass1,
+      parseWorkspaceLockfile(readFileSync(join(staging, 'pnpm-lock.yaml'), 'utf8')),
+      publicImporter => publicImporter,
+      matchDroppedPeerOverride(all.overrides, kept.overrides, present),
+    );
   }
   emit({ path: 'pnpm-lock.yaml', content: readFileSync(join(staging, 'pnpm-lock.yaml'), 'utf8') });
 };

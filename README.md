@@ -198,8 +198,11 @@ cannot quietly outlive the findings it was written for.
 Finds packages through `pnpm-workspace.yaml` and generates the public `pnpm-workspace.yaml` and
 `pnpm-lock.yaml`. The workspace file keeps only the catalog entries the exported packages use. The
 lockfile is your lockfile pruned by `pnpm install --lockfile-only`, then compared entry by entry
-with the original; any changed version is an error. pnpm 12's package-manager lock document is
-preserved, while OpenRepo compares and prunes the workspace lock document.
+with the original (and on the second pass against pass 1 after unused overrides and package lists
+are dropped, tolerating only existing `peerDependencies` range reversions for dropped non-removal
+overrides whose target is absent from the pruned graph); any changed version is an error. pnpm 12's
+package-manager lock document is preserved, while OpenRepo compares and prunes the workspace lock
+document.
 
 Each setting in `pnpm-workspace.yaml` is either copied (install policy such as `minimumReleaseAge`),
 regenerated (`packages`, catalogs, `overrides`), or rejected because it can't work in the public
