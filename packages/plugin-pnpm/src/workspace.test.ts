@@ -13,6 +13,7 @@ import {
   packageNameOf,
   publicWorkspaceYaml,
   toPackages,
+  WorkspaceYamlSchema,
   workspaceDependencyNames,
   workspaceDirs,
 } from './workspace.ts';
@@ -189,6 +190,108 @@ describe('publicWorkspaceYaml', () => {
         allowBuilds: {},
       }),
     ).toThrow(/ghost/);
+  });
+
+  it('preserves grouped catalog settings alongside pruned entries', () => {
+    const groupedSource = WorkspaceYamlSchema.parse({
+      packages: ['packages/*'],
+      catalog: {
+        mode: 'strict',
+        unused: 'prune',
+        defaultSaveTarget: 'web',
+        entries: { '@types/node': '^24', vite: '^8', unused: '^1' },
+      },
+      catalogs: { web: { react: '^19', unused: '^1' } },
+      overrides: { '@types/node': 'catalog:' },
+      minimumReleaseAge: 10080,
+    });
+    expect(
+      publicWorkspaceYaml(
+        groupedSource,
+        ['packages/a'],
+        [{ dependencies: { vite: 'catalog:' }, devDependencies: { react: 'catalog:web' } }],
+        { overrides: groupedSource.overrides ?? {}, allowBuilds: {} },
+      ),
+    ).toEqual({
+      packages: ['packages/a'],
+      minimumReleaseAge: 10080,
+      overrides: { '@types/node': 'catalog:' },
+      catalog: {
+        mode: 'strict',
+        unused: 'prune',
+        defaultSaveTarget: 'web',
+        entries: { '@types/node': '^24', vite: '^8' },
+      },
+      catalogs: { web: { react: '^19' } },
+    });
+
+    // Keeps grouped settings (including defaultSaveTarget, which pnpm creates on add) with
+    // `entries: {}` when no default catalog entry is referenced.
+    expect(
+      publicWorkspaceYaml(groupedSource, ['packages/a'], [], { overrides: {}, allowBuilds: {} }),
+    ).toEqual({
+      packages: ['packages/a'],
+      minimumReleaseAge: 10080,
+      catalog: { mode: 'strict', unused: 'prune', defaultSaveTarget: 'web', entries: {} },
+    });
+  });
+
+  it('omits an unconfigured grouped catalog block when no default entry is referenced', () => {
+    const entriesOnlySource = WorkspaceYamlSchema.parse({
+      packages: ['packages/*'],
+      catalog: { entries: { vite: '^8' } },
+    });
+    expect(
+      publicWorkspaceYaml(entriesOnlySource, ['packages/a'], [], {
+        overrides: {},
+        allowBuilds: {},
+      }),
+    ).toEqual({ packages: ['packages/a'] });
+  });
+
+  it('rejects invalid grouped catalog settings and unknown sibling keys', () => {
+    expect(() =>
+      WorkspaceYamlSchema.parse({
+        packages: ['packages/*'],
+        catalog: { unused: 'bogus', entries: {} },
+      }),
+    ).toThrow();
+    expect(() =>
+      WorkspaceYamlSchema.parse({
+        packages: ['packages/*'],
+        catalog: { mode: 'strict', unknownOption: true, entries: {} },
+      }),
+    ).toThrow();
+  });
+
+  it('supports default catalog pins defined under catalogs.default and rejects defining both', () => {
+    const catalogsDefaultSource = WorkspaceYamlSchema.parse({
+      packages: ['packages/*'],
+      catalogs: { default: { zod: '^4', unused: '^1' }, web: { react: '^19' } },
+    });
+    expect(
+      publicWorkspaceYaml(
+        catalogsDefaultSource,
+        ['packages/a'],
+        [{ dependencies: { zod: 'catalog:' }, devDependencies: { react: 'catalog:web' } }],
+        { overrides: {}, allowBuilds: {} },
+      ),
+    ).toEqual({
+      packages: ['packages/a'],
+      catalogs: { default: { zod: '^4' }, web: { react: '^19' } },
+    });
+    expect(() =>
+      publicWorkspaceYaml(
+        {
+          packages: ['packages/*'],
+          catalog: { zod: '^4' },
+          catalogs: { default: { zod: '^4' } },
+        },
+        ['packages/a'],
+        [],
+        { overrides: {}, allowBuilds: {} },
+      ),
+    ).toThrow(/both `catalog` and `catalogs\.default`/);
   });
 });
 

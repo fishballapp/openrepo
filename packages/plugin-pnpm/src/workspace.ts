@@ -3,10 +3,17 @@ import type { Package } from '@openrepo/cli';
 import { z } from 'zod';
 
 const Catalog = z.record(z.string(), z.string());
+const GroupedCatalog = z.strictObject({
+  entries: Catalog,
+  mode: z.enum(['manual', 'strict', 'prefer']).optional(),
+  unused: z.enum(['ignore', 'prune']).optional(),
+  defaultSaveTarget: z.string().optional(),
+});
+const DefaultCatalog = z.union([GroupedCatalog, Catalog]);
 
 export const WorkspaceYamlSchema = z.looseObject({
   packages: z.array(z.string()).default([]),
-  catalog: Catalog.optional(),
+  catalog: DefaultCatalog.optional(),
   catalogs: z.record(z.string(), Catalog).optional(),
   overrides: Catalog.optional(),
   allowBuilds: z.record(z.string(), z.boolean()).optional(),
@@ -53,7 +60,9 @@ const PORTABLE = [
   'minimumReleaseAge',
   'minimumReleaseAgeExclude',
   'catalogMode',
+  'catalogPrune',
   'cleanupUnusedCatalogs',
+  'saveCatalogName',
   'nodeLinker',
   'shamefullyHoist',
   'hoist',
@@ -251,6 +260,11 @@ const catalogNameOf = (spec: string): string | null => {
   return null;
 };
 
+const isGroupedCatalog = (
+  catalog: WorkspaceYaml['catalog'],
+): catalog is z.infer<typeof GroupedCatalog> =>
+  catalog !== undefined && typeof catalog.entries === 'object' && catalog.entries !== null;
+
 const pick = (source: Record<string, string> | undefined, names: Iterable<string>, label: string) =>
   Object.fromEntries(
     [...names].toSorted().map(name => {
@@ -293,23 +307,52 @@ export const publicWorkspaceYaml = (
     }),
     ({ cat }) => cat,
   );
+  if (source.catalog !== undefined && source.catalogs?.default !== undefined) {
+    throw new Error('pnpm-workspace.yaml defines both `catalog` and `catalogs.default`');
+  }
   const names = (cat: string) => (wanted.get(cat) ?? []).map(({ name }) => name);
-  const named = [...wanted.keys()].filter(cat => cat !== 'default').toSorted();
+  const usesCatalogsDefault =
+    source.catalog === undefined && source.catalogs?.default !== undefined;
+  const emittedCatalogNames = [...wanted.keys()]
+    .filter(cat => usesCatalogsDefault || cat !== 'default')
+    .toSorted();
+  const defaultCatalogOutput = (() => {
+    if (usesCatalogsDefault) return undefined;
+    const defaultCatalogSource = isGroupedCatalog(source.catalog)
+      ? source.catalog.entries
+      : source.catalog;
+    const pickedEntries = wanted.has('default')
+      ? pick(defaultCatalogSource, names('default'), 'catalog')
+      : undefined;
+    if (!isGroupedCatalog(source.catalog)) return pickedEntries;
+    const { mode, unused, defaultSaveTarget } = source.catalog;
+    const groupedSettings = {
+      ...(mode !== undefined && { mode }),
+      ...(unused !== undefined && { unused }),
+      ...(defaultSaveTarget !== undefined && { defaultSaveTarget }),
+    };
+    if (pickedEntries === undefined && Object.keys(groupedSettings).length === 0) return undefined;
+    // pnpm requires `entries` alongside grouped settings; without it, pnpm parses `catalog` as a
+    // flat package map.
+    return {
+      ...groupedSettings,
+      entries: pickedEntries ?? {},
+    };
+  })();
   return {
     packages: packageDirs.toSorted(),
     ...Object.fromEntries(kept.map(k => [k, source[k]])),
     ...Object.fromEntries(Object.entries(nameLists).filter(([, entries]) => entries.length > 0)),
-    ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
-    ...(Object.keys(allowBuilds).length > 0 ? { allowBuilds } : {}),
-    ...(wanted.has('default')
-      ? { catalog: pick(source.catalog, names('default'), 'catalog') }
-      : {}),
-    ...(named.length > 0
-      ? {
-          catalogs: Object.fromEntries(
-            named.map(cat => [cat, pick(source.catalogs?.[cat], names(cat), `catalogs.${cat}`)]),
-          ),
-        }
-      : {}),
+    ...(Object.keys(overrides).length > 0 && { overrides }),
+    ...(Object.keys(allowBuilds).length > 0 && { allowBuilds }),
+    ...(defaultCatalogOutput !== undefined && { catalog: defaultCatalogOutput }),
+    ...(emittedCatalogNames.length > 0 && {
+      catalogs: Object.fromEntries(
+        emittedCatalogNames.map(cat => [
+          cat,
+          pick(source.catalogs?.[cat], names(cat), `catalogs.${cat}`),
+        ]),
+      ),
+    }),
   };
 };

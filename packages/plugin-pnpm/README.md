@@ -2,8 +2,10 @@
 
 pnpm support for [OpenRepo](https://github.com/fishballapp/openrepo#readme). Finds packages
 through `pnpm-workspace.yaml` (so internal `workspace:` dependencies get copied in), then generates
-the public `pnpm-workspace.yaml` with only the catalog entries the exported packages use, and a
-`pnpm-lock.yaml` pruned from the private one with every version kept the same.
+the public `pnpm-workspace.yaml` with only the catalog entries the exported packages use (both flat
+`catalog:` / `catalogs.default` maps and pnpm's grouped `catalog: { mode, unused, defaultSaveTarget,
+entries }` block), and a `pnpm-lock.yaml` pruned from the private one with every version kept the
+same.
 
 ```ts
 import { pnpm } from '@openrepo/plugin-pnpm';
