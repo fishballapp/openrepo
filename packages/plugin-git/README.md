@@ -29,7 +29,7 @@ than the one its tip was ejected from commits nothing. Any other branch may go b
 
 `message` can be a string or a function. The function receives the export context plus
 `previous`, the commit at the tip of the branch (`sha`, `message` and `source`, the `ref-hash` it
-carries), which is enough to build a changelog. Requires `openrepo` as a peer dependency.
+carries), which is enough to build a changelog. Requires `@openrepo/cli` as a peer dependency.
 
 With `tag`, the commit that holds the ejected tree is tagged: committed first if the branch does
 not hold the tree yet, never on top of a newer one, and found through the `ref-hash:` trailers when

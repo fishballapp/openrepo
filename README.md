@@ -166,8 +166,8 @@ including what plugins changed or generated, to each plugin's `scan`. It runs on
 If a finding is not allowed, the eject stops and `outDir` is not touched. The scanning itself lives
 in plugins; use both of these:
 
-- [`@openrepo/plugin-local-leaks`](#openrepoplugin-local-leaks): paths from your machine and `.env`
-  files.
+- [`@openrepo/plugin-local-leaks`](#openrepoplugin-local-leaks): paths from your machine, `.env`
+  files and optional private terms.
 - [`@openrepo/plugin-secretlint`](#openrepoplugin-secretlint): tokens, API keys and private keys.
 
 With no scan plugin, nothing is scanned. A finding is named `<plugin>/<rule>`, like
@@ -226,16 +226,19 @@ is an error.
 
 ### `@openrepo/plugin-local-leaks`
 
-`localLeaks()`
+`localLeaks({ terms? })`
 
-Stops an eject that would publish something from your machine:
+Stops an eject that would publish something from your machine or a private word you list:
 
 - `local-leaks/path`: your home directory, the private repo root, and any home directory path
   (`/Users/<name>`, `/home/<name>`, `C:\Users\<name>`), also as JSON escapes it.
 - `local-leaks/env-file`: `.env` and `.env.*` files. `.env.example`, `.env.sample`, `.env.template`
   and `.env.schema` are fine.
+- `local-leaks/private-term`: with `localLeaks({ terms: [...] })`, any of those words, whole and in
+  any letter case, in a file or its path. Keep the list out of the tree it guards, since it would
+  leak the words itself; a finding shows the first four characters only.
 
-These are not secrets, so the error shows them in full.
+Paths and `.env` filenames are not secrets, so the error shows them in full.
 
 ### `@openrepo/plugin-secretlint`
 
